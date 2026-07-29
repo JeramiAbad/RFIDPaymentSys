@@ -1,13 +1,13 @@
 package com.example.rfidpaymentsys.data.remote
 
 import android.util.Log
-import com.example.rfidpaymentsys.data.entity.Transaction
-import com.example.rfidpaymentsys.data.entity.User
-import com.google.firebase.database.FirebaseDatabase
-import com.google.firebase.database.DataSnapshot
-import com.google.firebase.database.DatabaseError
-import com.google.firebase.database.ValueEventListener
-import com.google.firebase.database.ServerValue
+import com.example.rfidpaymentsys.data.entity.UserAccount
+import com.example.rfidpaymentsys.data.entity.RfidCard
+import com.example.rfidpaymentsys.data.entity.Transaction as AppTransaction
+import com.example.rfidpaymentsys.data.entity.ValidationLog
+import com.example.rfidpaymentsys.data.entity.IncomeReport
+import com.example.rfidpaymentsys.data.entity.AuditLog
+import com.google.firebase.database.*
 import kotlinx.coroutines.tasks.await
 
 class RealtimeDatabaseManager {
@@ -23,7 +23,7 @@ class RealtimeDatabaseManager {
                 instance.setPersistenceEnabled(true)
                 isPersistenceSet = true
             } catch (e: Exception) {
-                Log.w("FirebaseDB", "Persistence already enabled")
+                Log.w("FirebaseDB", "Persistence error: ${e.message}")
             }
         }
         instance
@@ -31,74 +31,170 @@ class RealtimeDatabaseManager {
     
     private val rootRef by lazy { db.reference }
 
-    fun uploadUser(user: User) {
-        // Pushes the entire user object (Boss setup)
-        rootRef.child("users").child(user.uid).setValue(user)
+    fun uploadUserAccount(user: UserAccount) {
+        val values = mapOf(
+            "UserID" to user.userID,
+            "Name" to user.name,
+            "Role" to user.role,
+            "ContactInfo" to user.contactInfo,
+            "RegistrationDate" to user.registrationDate,
+            "Password" to user.password,
+            "GcashNumber" to user.gcashNumber,
+            "Balance" to user.balance
+        )
+        rootRef.child("Users").child(user.userID).setValue(values)
     }
 
-    /**
-     * Subtracts/Adds an amount on the server. The Database is the Boss of the math.
-     * This works perfectly even when offline.
-     */
-    fun updateBalanceInCloud(uid: String, delta: Double) {
-        rootRef.child("users").child(uid).child("balance").setValue(ServerValue.increment(delta))
+    fun uploadRfidCard(card: RfidCard) {
+        val values = mapOf(
+            "CardID" to card.cardID,
+            "UserID" to card.userID,
+            "LastReload" to card.lastReload,
+            "Status" to card.status
+        )
+        rootRef.child("Cards").child(card.cardID).setValue(values)
     }
 
-    fun uploadTransaction(transaction: Transaction) {
-        rootRef.child("transactions").child(transaction.id.toString()).setValue(transaction)
+    fun updateUserBalance(userID: String, delta: Double) {
+        rootRef.child("Users").child(userID).child("Balance").setValue(ServerValue.increment(delta))
     }
 
-    suspend fun fetchAllUsers(): List<User> {
-        return try {
-            val snapshot = rootRef.child("users").get().await()
-            parseUsers(snapshot)
-        } catch (e: Exception) {
-            Log.e("FirebaseDB", "Error fetching users", e)
-            emptyList()
-        }
+    fun uploadTransaction(transaction: AppTransaction) {
+        val values = mapOf(
+            "TransactionID" to transaction.transactionID,
+            "UserID" to transaction.userID,
+            "DriverID" to transaction.driverID,
+            "Amount" to transaction.amount,
+            "Method" to transaction.method,
+            "Timestamp" to transaction.timestamp,
+            "Status" to transaction.status,
+            "SyncFlag" to transaction.syncFlag
+        )
+        rootRef.child("Transactions").child(transaction.transactionID.toString()).setValue(values)
     }
 
-    suspend fun syncAllTransactions(transactions: List<Transaction>) {
-        try {
-            rootRef.child("transactions").removeValue().await()
-            if (transactions.isNotEmpty()) {
-                val transactionsMap = transactions.associateBy { it.id.toString() }
-                rootRef.child("transactions").updateChildren(transactionsMap).await()
-            }
-        } catch (e: Exception) {
-            Log.e("FirebaseDB", "Error syncing transactions", e)
-        }
+    fun uploadValidationLog(log: ValidationLog) {
+        val values = mapOf(
+            "ValidationID" to log.validationID,
+            "TransactionID" to log.transactionID,
+            "ValidatorID" to log.validatorID,
+            "Result" to log.result,
+            "Timestamp" to log.timestamp
+        )
+        val key = if (log.validationID != 0) log.validationID.toString() else rootRef.child("ValidationLogs").push().key
+        key?.let { rootRef.child("ValidationLogs").child(it).setValue(values) }
     }
-    
-    fun listenToUsers(onUpdate: (List<User>) -> Unit) {
-        rootRef.child("users").addValueEventListener(object : ValueEventListener {
+
+    fun uploadIncomeReport(report: IncomeReport) {
+        val values = mapOf(
+            "ReportID" to report.reportID,
+            "DriverID" to report.driverID,
+            "TotalAmount" to report.totalAmount,
+            "DateGenerated" to report.dateGenerated,
+            "Period" to report.period
+        )
+        val key = if (report.reportID != 0) report.reportID.toString() else rootRef.child("IncomeReports").push().key
+        key?.let { rootRef.child("IncomeReports").child(it).setValue(values) }
+    }
+
+    fun uploadAuditLog(log: AuditLog) {
+        val values = mapOf(
+            "LogID" to log.id,
+            "Action" to log.action,
+            "Details" to log.details,
+            "AdminUid" to log.adminUid,
+            "Timestamp" to log.timestamp
+        )
+        rootRef.child("AuditLogs").push().setValue(values)
+    }
+
+    fun listenToGcashNumber(onUpdate: (String) -> Unit) {
+        rootRef.child("Settings").child("GcashNumber").addValueEventListener(object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
-                onUpdate(parseUsers(snapshot))
+                onUpdate(snapshot.value?.toString() ?: "")
             }
-            override fun onCancelled(error: DatabaseError) {
-                Log.e("FirebaseDB", "Listener cancelled: ${error.message}")
-            }
+            override fun onCancelled(error: DatabaseError) {}
         })
     }
 
-    private fun parseUsers(snapshot: DataSnapshot): List<User> {
-        val usersList = mutableListOf<User>()
-        for (child in snapshot.children) {
-            try {
-                val uid = child.child("uid").value?.toString() ?: child.key ?: ""
-                val name = child.child("name").value?.toString() ?: ""
-                val balance = when (val b = child.child("balance").value) {
-                    is Number -> b.toDouble()
-                    is String -> b.toDoubleOrNull() ?: 0.0
-                    else -> 0.0
+    fun listenToUsers(onUpdate: (List<UserAccount>) -> Unit) {
+        rootRef.child("Users").addValueEventListener(object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                val list = mutableListOf<UserAccount>()
+                for (child in snapshot.children) {
+                    try {
+                        val id = child.child("UserID").value?.toString() ?: child.key ?: ""
+                        val name = child.child("Name").value?.toString() ?: ""
+                        val role = child.child("Role").value?.toString() ?: "CLIENT"
+                        val info = child.child("ContactInfo").value?.toString() ?: ""
+                        val date = child.child("RegistrationDate").getValue(Long::class.java) ?: 0L
+                        val pass = child.child("Password").value?.toString() ?: ""
+                        val gcash = child.child("GcashNumber").value?.toString() ?: ""
+                        val balance = when (val b = child.child("Balance").value) {
+                            is Number -> b.toDouble()
+                            is String -> b.toDoubleOrNull() ?: 0.0
+                            else -> 0.0
+                        }
+                        
+                        if (id.isNotBlank()) {
+                            list.add(UserAccount(id, name, role, info, date, pass, gcash, balance))
+                        }
+                    } catch (_: Exception) {
+                        Log.e("FirebaseDB", "Error parsing user account")
+                    }
                 }
-                if (uid.isNotBlank()) {
-                    usersList.add(User(uid, name, balance))
-                }
-            } catch (e: Exception) {
-                Log.e("FirebaseDB", "Error parsing user", e)
+                onUpdate(list)
             }
-        }
-        return usersList
+            override fun onCancelled(error: DatabaseError) {}
+        })
+    }
+
+    fun listenToCards(onUpdate: (List<RfidCard>) -> Unit) {
+        rootRef.child("Cards").addValueEventListener(object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                val list = mutableListOf<RfidCard>()
+                for (child in snapshot.children) {
+                    try {
+                        val cardID = child.child("CardID").value?.toString() ?: child.key ?: ""
+                        val userID = child.child("UserID").value?.toString() ?: ""
+                        val status = child.child("Status").value?.toString() ?: "ACTIVE"
+                        val lastReload = when (val lr = child.child("LastReload").value) {
+                            is Number -> lr.toLong()
+                            is String -> lr.toLongOrNull() ?: 0L
+                            else -> 0L
+                        }
+                        
+                        if (cardID.isNotBlank()) {
+                            list.add(RfidCard(cardID, userID, lastReload, status))
+                        }
+                    } catch (_: Exception) {
+                        Log.e("FirebaseDB", "Error parsing rfid card")
+                    }
+                }
+                onUpdate(list)
+            }
+            override fun onCancelled(error: DatabaseError) {}
+        })
+    }
+
+    suspend fun fetchAllCards(): List<RfidCard> {
+        return try {
+            val snapshot = rootRef.child("Cards").get().await()
+            val list = mutableListOf<RfidCard>()
+            for (child in snapshot.children) {
+                val cardID = child.child("CardID").value?.toString() ?: child.key ?: ""
+                val userID = child.child("UserID").value?.toString() ?: ""
+                val status = child.child("Status").value?.toString() ?: "ACTIVE"
+                val lastReload = when (val lr = child.child("LastReload").value) {
+                    is Number -> lr.toLong()
+                    is String -> lr.toLongOrNull() ?: 0L
+                    else -> 0L
+                }
+                if (cardID.isNotBlank()) {
+                    list.add(RfidCard(cardID, userID, lastReload, status))
+                }
+            }
+            list
+        } catch (_: Exception) { emptyList() }
     }
 }

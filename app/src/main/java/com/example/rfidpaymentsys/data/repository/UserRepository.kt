@@ -1,54 +1,79 @@
 package com.example.rfidpaymentsys.data.repository
 
-import com.example.rfidpaymentsys.data.dao.TransactionDao
-import com.example.rfidpaymentsys.data.dao.UserDao
-import com.example.rfidpaymentsys.data.entity.Transaction
-import com.example.rfidpaymentsys.data.entity.User
+import com.example.rfidpaymentsys.data.dao.*
+import com.example.rfidpaymentsys.data.entity.*
 import kotlinx.coroutines.flow.Flow
 
 class UserRepository(
     private val userDao: UserDao,
-    private val transactionDao: TransactionDao
+    private val transactionDao: TransactionDao,
+    private val auditLogDao: AuditLogDao,
+    private val validationLogDao: ValidationLogDao,
+    private val incomeReportDao: IncomeReportDao
 ) {
-    val allUsers: Flow<List<User>> = userDao.getAllUsers()
+    val allUsers: Flow<List<UserAccount>> = userDao.getAllUsers()
 
-    suspend fun getUserByUid(uid: String): User? {
-        return userDao.getUserByUid(uid)
+    suspend fun getUserById(id: String): UserAccount? {
+        return userDao.getUserById(id)
     }
 
-    suspend fun insertUser(user: User) {
+    suspend fun getUserByName(name: String): UserAccount? {
+        return userDao.getUserByName(name)
+    }
+
+    suspend fun insertUser(user: UserAccount) {
         userDao.insertUser(user)
     }
 
-    suspend fun updateUser(user: User) {
+    suspend fun updateUser(user: UserAccount) {
         userDao.updateUser(user)
     }
 
-    suspend fun deleteUser(user: User) {
+    suspend fun deleteUser(user: UserAccount) {
         userDao.deleteUser(user)
     }
 
-    suspend fun syncUsers(cloudUsers: List<User>) {
-        if (cloudUsers.isEmpty()) {
-            userDao.deleteAll()
-        } else {
-            // Update/Insert all cloud users
-            cloudUsers.forEach { userDao.insertUser(it) }
-            // Remove any local users that are NOT in the cloud list
-            val cloudUids = cloudUsers.map { it.uid }
-            userDao.deleteAllExcept(cloudUids)
-        }
+    // Card logic
+    suspend fun getCardById(cardId: String): RfidCard? {
+        return userDao.getCardById(cardId)
     }
 
-    suspend fun insertTransaction(transaction: Transaction) {
-        transactionDao.insertTransaction(transaction)
+    suspend fun getCardByUserId(userId: String): RfidCard? {
+        return userDao.getCardByUserId(userId)
     }
 
-    fun getTransactionsForUser(uid: String): Flow<List<Transaction>> {
-        return transactionDao.getTransactionsForUser(uid)
+    fun getCardByUserIdFlow(userId: String): Flow<RfidCard?> {
+        return userDao.getCardByUserIdFlow(userId)
+    }
+
+    suspend fun insertCard(card: RfidCard) {
+        userDao.insertCard(card)
+    }
+
+    suspend fun insertTransaction(transaction: Transaction): Long {
+        return transactionDao.insertTransaction(transaction)
+    }
+
+    fun getRecentTransactionsForUser(uid: String): Flow<List<Transaction>> {
+        return transactionDao.getRecentTransactionsForUser(uid)
     }
 
     val allTransactions: Flow<List<Transaction>> = transactionDao.getAllTransactions()
+
+    // Audit Logs
+    val allAuditLogs: Flow<List<AuditLog>> = auditLogDao.getAllAuditLogs()
+
+    suspend fun insertAuditLog(log: AuditLog) {
+        auditLogDao.insertAuditLog(log)
+    }
+
+    suspend fun insertValidationLog(log: ValidationLog) {
+        validationLogDao.insertLog(log)
+    }
+
+    suspend fun insertIncomeReport(report: IncomeReport) {
+        incomeReportDao.insertReport(report)
+    }
 
     suspend fun deleteNonProfitTransactions() {
         transactionDao.deleteNonProfitTransactions()
@@ -56,5 +81,19 @@ class UserRepository(
 
     suspend fun deleteAllTransactions() {
         transactionDao.deleteAllTransactions()
+    }
+
+    suspend fun syncUsers(cloudUsers: List<UserAccount>) {
+        // We don't want to clear everything here if we are only syncing users
+        // But for a simple sync:
+        cloudUsers.forEach { user ->
+            userDao.insertUser(user)
+        }
+    }
+
+    suspend fun syncCards(cloudCards: List<RfidCard>) {
+        cloudCards.forEach { card ->
+            userDao.insertCard(card)
+        }
     }
 }

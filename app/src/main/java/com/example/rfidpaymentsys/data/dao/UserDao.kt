@@ -1,29 +1,53 @@
 package com.example.rfidpaymentsys.data.dao
 
 import androidx.room.*
-import com.example.rfidpaymentsys.data.entity.User
+import com.example.rfidpaymentsys.data.entity.UserAccount
+import com.example.rfidpaymentsys.data.entity.RfidCard
 import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface UserDao {
-    @Query("SELECT * FROM users WHERE uid = :uid")
-    suspend fun getUserByUid(uid: String): User?
+    // User Account Queries
+    @Query("SELECT * FROM user_accounts WHERE userID = :id")
+    suspend fun getUserById(id: String): UserAccount?
 
-    @Query("SELECT * FROM users")
-    fun getAllUsers(): Flow<List<User>>
+    @Query("SELECT * FROM user_accounts WHERE name = :name COLLATE NOCASE")
+    suspend fun getUserByName(name: String): UserAccount?
+
+    @Query("SELECT * FROM user_accounts")
+    fun getAllUsers(): Flow<List<UserAccount>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertUser(user: User)
+    suspend fun insertUser(user: UserAccount)
 
     @Update
-    suspend fun updateUser(user: User)
+    suspend fun updateUser(user: UserAccount)
 
     @Delete
-    suspend fun deleteUser(user: User)
+    suspend fun deleteUser(user: UserAccount)
 
-    @Query("DELETE FROM users WHERE uid NOT IN (:uids)")
-    suspend fun deleteAllExcept(uids: List<String>)
+    // RFID Card Queries
+    @Query("SELECT * FROM rfid_cards WHERE cardID = :cardId")
+    suspend fun getCardById(cardId: String): RfidCard?
 
-    @Query("DELETE FROM users")
-    suspend fun deleteAll()
+    @Query("SELECT * FROM rfid_cards WHERE userID = :userId")
+    suspend fun getCardByUserId(userId: String): RfidCard?
+
+    @Query("SELECT * FROM rfid_cards WHERE userID = :userId")
+    fun getCardByUserIdFlow(userId: String): Flow<RfidCard?>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertCard(card: RfidCard)
+
+    @Update
+    suspend fun updateCard(card: RfidCard)
+
+    @Query("DELETE FROM rfid_cards WHERE cardID = :cardId")
+    suspend fun deleteCard(cardId: String)
+
+    @Query("DELETE FROM user_accounts")
+    suspend fun deleteAllUsers()
+
+    @Query("DELETE FROM rfid_cards")
+    suspend fun deleteAllCards()
 }

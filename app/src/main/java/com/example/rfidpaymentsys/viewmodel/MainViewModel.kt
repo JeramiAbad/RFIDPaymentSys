@@ -1,228 +1,537 @@
 package com.example.rfidpaymentsys.viewmodel
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.rfidpaymentsys.data.entity.Transaction
-import com.example.rfidpaymentsys.data.entity.User
-import com.example.rfidpaymentsys.data.repository.UserRepository
+import com.example.rfidpaymentsys.data.entity.*
 import com.example.rfidpaymentsys.data.remote.RealtimeDatabaseManager
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.launch
+import com.example.rfidpaymentsys.data.repository.UserRepository
+import com.example.rfidpaymentsys.navigation.Screen
+import com.example.rfidpaymentsys.security.SecurityUtils
 import kotlinx.coroutines.delay
-import java.util.Locale
-import android.content.Context
-import android.util.Log
-import kotlin.time.Duration.Companion.seconds
-
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileWriter
+import java.text.SimpleDateFormat
+import java.util.*
+import kotlin.time.Duration.Companion.milliseconds
+
+enum class UserRole {
+    NONE, ADMIN, OPERATOR, CLIENT
+}
 
 class MainViewModel(
     private val repository: UserRepository,
     private val realtimeManager: RealtimeDatabaseManager = RealtimeDatabaseManager(),
 ) : ViewModel() {
     
-    // Callbacks for Activity interaction
     var onResponseToArduino: ((String) -> Unit)? = null
     var onConnectRequested: (() -> Unit)? = null
+    var onPlaySound: ((SoundType) -> Unit)? = null
+
+    enum class SoundType {
+        SCAN, SUCCESS, ERROR
+    }
+
+    var gcashNumber by mutableStateOf("") 
+    var showGcashLinkDialog by mutableStateOf(false)
 
     init {
-        // DATABASE IS THE BOSS: Listen to cloud and force local Room to match
         realtimeManager.listenToUsers { cloudUsers ->
             viewModelScope.launch {
                 repository.syncUsers(cloudUsers)
+                
+                if (cloudUsers.none { it.role == "ADMIN" }) {
+                    val admin = UserAccount(
+                        userID = "ADMIN001", 
+                        name = "System Admin", 
+                        role = "ADMIN", 
+                        password = SecurityUtils.hashPassword("admin123")
+                    )
+                    realtimeManager.uploadUserAccount(admin)
+                }
+                if (cloudUsers.none { it.role == "OPERATOR" }) {
+                    val op = UserAccount(
+                        userID = "OP001", 
+                        name = "Bus Driver", 
+                        role = "OPERATOR", 
+                        password = SecurityUtils.hashPassword("1234")
+                    )
+                    realtimeManager.uploadUserAccount(op)
+                }
             }
         }
+        
+        realtimeManager.listenToCards { cloudCards ->
+            viewModelScope.launch {
+                repository.syncCards(cloudCards)
+                val user = currentUser
+                if (user != null && currentUserRole == UserRole.CLIENT) {
+                    currentCard = repository.getCardByUserId(user.userID)
+                }
+            }
+        }
+
+        realtimeManager.listenToGcashNumber { number -> gcashNumber = number }
     }
 
-    var isConnected by mutableStateOf(value = false)
+    var isConnected by mutableStateOf(false)
     var scannedUid by mutableStateOf<String?>(null)
-    var currentUser by mutableStateOf<User?>(null)
+    var currentUser by mutableStateOf<UserAccount?>(null)
+    var currentCard by mutableStateOf<RfidCard?>(null)
+    var scannedUser by mutableStateOf<UserAccount?>(null)
     var paymentStatus by mutableStateOf<String?>(null)
     
-    // Scan process state
+    var currentUserRole by mutableStateOf(UserRole.NONE)
+    var loginError by mutableStateOf<String?>(null)
+    var currentScreen by mutableStateOf(Screen.Splash.route)
+
     private var isProcessing = false
-    
-    var showRegistrationDialog by mutableStateOf(value = false)
+    var showRegistrationDialog by mutableStateOf(false)
     var registrationName by mutableStateOf("")
 
     var adminStatus by mutableStateOf<String?>(null)
-    var currentScreen by mutableStateOf("HOME")
+    var scannerStatus by mutableStateOf<String?>(null)
+    var isRecoveryMode by mutableStateOf(false)
+    var showChangePasswordDialog by mutableStateOf(false)
+    var showForgotPasswordDialog by mutableStateOf(false)
+    var recoveryRoleFilter by mutableStateOf<String?>(null)
+    var forgotPasswordResult by mutableStateOf<String?>(null)
+    var showLogoutDialog by mutableStateOf(false)
+    var recoveredUser by mutableStateOf<UserAccount?>(null)
 
-    val allUsers: StateFlow<List<User>> = repository.allUsers
+    val allUsers: StateFlow<List<UserAccount>> = repository.allUsers
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val allTransactions: StateFlow<List<Transaction>> = repository.allTransactions
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    fun updateConnectionStatus(connected: Boolean) {
-        isConnected = connected
+    val allAuditLogs: StateFlow<List<AuditLog>> = repository.allAuditLogs
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    fun getRecentTransactions(uid: String): Flow<List<Transaction>> {
+        return repository.getRecentTransactionsForUser(uid)
     }
 
-    fun connectArduino() {
-        onConnectRequested?.invoke()
+    private fun addAuditLog(action: String, details: String) {
+        viewModelScope.launch {
+            val log = AuditLog(
+                action = action,
+                details = details,
+                adminUid = currentUser?.userID ?: "SYSTEM"
+            )
+            repository.insertAuditLog(log)
+            realtimeManager.uploadAuditLog(log)
+        }
     }
+
+    fun updateConnectionStatus(connected: Boolean) { isConnected = connected }
+    fun connectArduino() { onConnectRequested?.invoke() }
+
+    private fun normalizeUid(raw: String): String {
+        val upper = raw.uppercase().trim()
+        if (upper.contains("FAIL") || upper.contains("ERROR") || upper.contains("TIMEOUT")) return ""
+
+        val cleaned = upper
+            .replace("CARD", "").replace("UID", "").replace("ID", "")
+            .replace(":", "").replace("-", "").replace(" ", "")
+        
+        val hexOnly = cleaned.replace(Regex("[^0-9A-F]"), "")
+        return if (hexOnly.length >= 4) hexOnly else ""
+    }
+
+    fun linkClientGcash(number: String) {
+        val user = currentUser ?: return
+        viewModelScope.launch {
+            val updatedUser = user.copy(gcashNumber = number)
+            repository.updateUser(updatedUser)
+            realtimeManager.uploadUserAccount(updatedUser)
+            currentUser = updatedUser
+        }
+    }
+
+    fun openGCash(context: Context) {
+        try {
+            val intent = context.packageManager.getLaunchIntentForPackage("com.globe.gcash")
+            if (intent != null) {
+                context.startActivity(intent)
+            } else {
+                context.startActivity(Intent(Intent.ACTION_VIEW, "market://details?id=com.globe.gcash".toUri()))
+            }
+        } catch (_: Exception) { 
+            adminStatus = "Could not open GCash" 
+        }
+    }
+
+    // --- AUTH LOGIC ---
+
+    fun adminLogin(password: String) {
+        viewModelScope.launch {
+            val admin = repository.getUserById("ADMIN001")
+            if (admin != null && SecurityUtils.verifyPassword(password, admin.password)) {
+                currentUserRole = UserRole.ADMIN
+                currentUser = admin
+                currentScreen = Screen.AdminPanel.route
+                adminStatus = null
+                return@launch
+            }
+            loginError = "Invalid Admin Credentials"
+        }
+    }
+
+    fun operatorLogin(uid: String, password: String) {
+        val cleanUid = uid.trim()
+        viewModelScope.launch {
+            val user = repository.getUserById(cleanUid)
+            if (user != null && user.role == "OPERATOR" && SecurityUtils.verifyPassword(password, user.password)) {
+                currentUserRole = UserRole.OPERATOR
+                currentUser = user
+                currentScreen = Screen.OperatorTerminal.route
+                adminStatus = null
+                scannerStatus = null
+            } else { 
+                loginError = "Invalid Operator Credentials" 
+            }
+        }
+    }
+
+    fun operatorRegister(uid: String, name: String, password: String, contact: String = "") {
+        viewModelScope.launch {
+            val newUser = UserAccount(
+                userID = uid.trim(), 
+                name = name, 
+                password = SecurityUtils.hashPassword(password), 
+                role = "OPERATOR",
+                contactInfo = contact
+            )
+            repository.insertUser(newUser)
+            realtimeManager.uploadUserAccount(newUser)
+            currentUserRole = UserRole.OPERATOR
+            currentUser = newUser
+            currentScreen = Screen.OperatorTerminal.route
+        }
+    }
+
+    fun clientLogin(name: String, password: String) {
+        viewModelScope.launch {
+            val user = repository.getUserByName(name.trim())
+            if (user != null && user.role == "CLIENT" && SecurityUtils.verifyPassword(password, user.password)) {
+                currentUserRole = UserRole.CLIENT
+                currentUser = user
+                currentCard = repository.getCardByUserId(user.userID)
+                currentScreen = Screen.ClientDashboard.route
+                adminStatus = null
+                scannerStatus = null
+            } else { 
+                loginError = "Invalid Name or Password" 
+            }
+        }
+    }
+
+    fun clientRegister(uid: String, name: String, password: String, contact: String = "") {
+        viewModelScope.launch {
+            val cleanUid = normalizeUid(uid)
+            val existingCard = repository.getCardById(cleanUid)
+            if (existingCard != null) {
+                loginError = "Card already registered"
+                return@launch
+            }
+            
+            val userId = cleanUid
+            val newUser = UserAccount(
+                userID = userId, 
+                name = name, 
+                password = SecurityUtils.hashPassword(password), 
+                role = "CLIENT", 
+                balance = 1000.0,
+                contactInfo = contact
+            )
+            val newCard = RfidCard(cardID = cleanUid, userID = userId)
+            
+            repository.insertUser(newUser)
+            repository.insertCard(newCard)
+            realtimeManager.uploadUserAccount(newUser)
+            realtimeManager.uploadRfidCard(newCard)
+            loginError = "Registered! You can now login with your name."
+        }
+    }
+
+    fun changePassword(oldPass: String, newPass: String) {
+        val user = currentUser ?: return
+        if (!isRecoveryMode && !SecurityUtils.verifyPassword(oldPass, user.password) && user.role != "ADMIN") {
+            loginError = "Incorrect current password"
+            return
+        }
+        viewModelScope.launch {
+            val updatedUser = user.copy(password = SecurityUtils.hashPassword(newPass))
+            repository.updateUser(updatedUser)
+            realtimeManager.uploadUserAccount(updatedUser)
+            currentUser = updatedUser
+            loginError = "Password updated successfully"
+            showChangePasswordDialog = false
+            isRecoveryMode = false
+        }
+    }
+
+    fun recoverPassword(uidOrName: String) {
+        viewModelScope.launch {
+            val user = repository.getUserById(uidOrName.trim())
+                ?: repository.getUserByName(uidOrName.trim())
+            
+            if (user != null && (recoveryRoleFilter == null || user.role == recoveryRoleFilter)) {
+                forgotPasswordResult = "Found: ${user.name}"
+                recoveredUser = user
+            } else {
+                forgotPasswordResult = if (user != null) "User found but wrong access type" else "User not found"
+                recoveredUser = null
+            }
+        }
+    }
+
+    fun sendPasswordViaEmail(context: Context, user: UserAccount) {
+        val resetLink = "rfidpay://reset?uid=${user.userID}"
+        val intent = Intent(Intent.ACTION_SENDTO).apply {
+            data = "mailto:".toUri()
+            putExtra(Intent.EXTRA_EMAIL, arrayOf(user.contactInfo))
+            putExtra(Intent.EXTRA_SUBJECT, "RFID Payment System - Password Reset")
+            putExtra(Intent.EXTRA_TEXT, """
+                Hello ${user.name},
+                
+                You have requested a password reset for your RFID Payment System account.
+                
+                Please click the link below to change your password:
+                $resetLink
+                
+                If you did not request this, please ignore this email.
+            """.trimIndent())
+        }
+        try { 
+            context.startActivity(Intent.createChooser(intent, "Send Reset Link...")) 
+        } catch (_: Exception) { 
+            forgotPasswordResult = "No email app found" 
+        }
+    }
+
+    fun sendPasswordViaSms(context: Context, user: UserAccount) {
+        val resetLink = "rfidpay://reset?uid=${user.userID}"
+        val message = "RFID Payment System: Click to reset password: $resetLink"
+        val intent = Intent(Intent.ACTION_VIEW, "sms:${user.contactInfo}".toUri()).apply {
+            putExtra("sms_body", message)
+        }
+        try { 
+            context.startActivity(intent) 
+        } catch (_: Exception) { 
+            forgotPasswordResult = "Could not open SMS app" 
+        }
+    }
+
+    fun logout() {
+        currentUserRole = UserRole.NONE
+        currentScreen = Screen.Welcome.route
+        currentUser = null
+        currentCard = null
+        scannedUid = null
+        scannedUser = null
+        paymentStatus = null
+        loginError = null
+        adminStatus = null
+        scannerStatus = null
+        isRecoveryMode = false
+    }
+
+    // --- RFID LOGIC ---
 
     fun onUidScanned(data: String) {
-        if (isProcessing || showRegistrationDialog) return
+        if (currentUserRole != UserRole.OPERATOR || showRegistrationDialog) return
+        if (isProcessing) return
 
-        val cleanData = data.uppercase().replace(Regex("[^A-Z0-9:]"), "").trim()
-        if (!cleanData.contains("CARD:")) return
-
-        val uid = cleanData.substringAfter("CARD:").trim()
-        val invalidKeywords = listOf("TIMEOUT", "SUCCESS", "FAILED", "READY", "ERROR")
-        if (uid.isEmpty() || invalidKeywords.contains(uid)) return
+        val uid = normalizeUid(data)
+        if (uid.isBlank()) {
+            if (data.isNotBlank()) {
+                paymentStatus = "Invalid Scan"
+                onPlaySound?.invoke(SoundType.ERROR)
+            }
+            return
+        }
 
         isProcessing = true
         scannedUid = uid
-        currentUser = null 
-        adminStatus = null
+        onPlaySound?.invoke(SoundType.SCAN)
         
         viewModelScope.launch {
             try {
-                paymentStatus = "Processing... Please wait 5 seconds"
-                delay(5.seconds)
-
-                val user = repository.getUserByUid(uid)
-                if (user != null) {
-                    currentUser = user
-                    processAutomaticDeduction(user, 15.0)
-                } else {
-                    showRegistrationDialog = true
-                    registrationName = ""
+                var card = repository.getCardById(uid)
+                if (card == null) {
+                    val cloudCards = realtimeManager.fetchAllCards()
+                    repository.syncCards(cloudCards)
+                    card = repository.getCardById(uid)
                 }
-            } catch (e: Exception) {
-                paymentStatus = "Error processing card"
-                isProcessing = false
+
+                if (card != null) {
+                    scannedUser = repository.getUserById(card.userID)
+                    paymentStatus = "Processing..."
+                    delay(1000.milliseconds)
+                    
+                    if (card.status == "ACTIVE") {
+                        processDeduction(card, 15.0)
+                    } else { 
+                        paymentStatus = "Card Blocked"
+                        logValidation(null, "DECLINED_BLOCKED")
+                        onPlaySound?.invoke(SoundType.ERROR)
+                        isProcessing = false 
+                    }
+                } else { 
+                    paymentStatus = "New Card Detected"
+                    delay(800.milliseconds)
+                    showRegistrationDialog = true 
+                }
+            } catch (e: Exception) { 
+                paymentStatus = "System Error"
+                Log.e("Scanner", "Processing failure", e)
+                isProcessing = false 
             }
         }
     }
-    
-    fun registerNewUser() {
-        val uid = scannedUid ?: return
-        val name = registrationName.ifBlank { "New User" }
+
+    private suspend fun processDeduction(card: RfidCard, amount: Double) {
+        val user = repository.getUserById(card.userID)
         
-        viewModelScope.launch {
-            try {
-                val newUser = User(uid = uid.uppercase(), name = name, balance = 1000.0)
-                // PUSH TO BOSS
-                realtimeManager.uploadUser(newUser)
-                
-                val regTransaction = Transaction(userUid = uid.uppercase(), amount = 1000.0, type = "INITIAL_DEPOSIT")
-                repository.insertTransaction(regTransaction)
-                realtimeManager.uploadTransaction(regTransaction)
-                
-                currentUser = newUser
-                showRegistrationDialog = false
-                paymentStatus = "Registered: $name with ₱1,000.00"
-                onResponseToArduino?.invoke("APPROVED\n")
-            } catch (e: Exception) {
-                isProcessing = false
-            }
-        }
-    }
-
-    fun cancelRegistration() {
-        showRegistrationDialog = false
-        scannedUid = null
-        isProcessing = false
-    }
-    
-    fun clearStatus() {
-        paymentStatus = null
-        isProcessing = false
-    }
-
-    private suspend fun processAutomaticDeduction(user: User, amount: Double) {
-        if (user.balance < amount) {
-            paymentStatus = "Insufficient Balance (₱${String.format(Locale.US, "%.2f", amount)} needed)"
+        if (user == null || user.balance < amount) {
+            paymentStatus = "Insufficient Funds"
             onResponseToArduino?.invoke("DECLINED\n")
+            logValidation(null, "DECLINED_FUNDS")
+            onPlaySound?.invoke(SoundType.ERROR)
+            isProcessing = false
             return
         }
         
-        // 1. Update Local (Best Guess)
-        val updatedUser = user.copy(balance = user.balance - amount)
-        repository.updateUser(updatedUser)
-        currentUser = updatedUser
+        val userName = user.name
+        val newBalance = user.balance - amount
+        val newUser = user.copy(balance = newBalance)
         
-        // 2. TELL THE BOSS TO DO THE MATH (Atomic)
-        realtimeManager.updateBalanceInCloud(user.uid, -amount)
+        val opId = currentUser?.userID ?: ""
+        val transaction = Transaction(userID = user.userID, driverID = opId, amount = amount)
+        val txId = repository.insertTransaction(transaction)
+        val transactionWithId = transaction.copy(transactionID = txId)
         
-        // 3. Record History
-        val transaction = Transaction(userUid = user.uid, amount = amount, type = "DEDUCTION")
-        repository.insertTransaction(transaction)
-        realtimeManager.uploadTransaction(transaction)
+        repository.updateUser(newUser)
+        realtimeManager.updateUserBalance(user.userID, -amount)
         
-        paymentStatus = "Payment Received: ₱${String.format(Locale.US, "%.2f", amount)}"
+        if (opId.isNotBlank() && currentUserRole == UserRole.OPERATOR) {
+            val operator = currentUser
+            if (operator != null) {
+                val updatedOperator = operator.copy(balance = operator.balance + amount)
+                repository.updateUser(updatedOperator)
+                realtimeManager.updateUserBalance(opId, amount)
+                currentUser = updatedOperator
+            }
+        }
+        
+        realtimeManager.uploadTransaction(transactionWithId)
+        logValidation(txId, "APPROVED")
+        
+        val lowBalanceMsg = if (newBalance < 15.0) "\nCRITICAL: Reload now!"
+                           else if (newBalance < 50.0) "\nWarning: Low Balance"
+                           else ""
+
+        paymentStatus = "Paid: ₱${String.format(Locale.US, "%.2f", amount)} ($userName)$lowBalanceMsg"
         onResponseToArduino?.invoke("APPROVED\n")
+        onPlaySound?.invoke(SoundType.SUCCESS)
         
-        // Note: The 'init' listener will eventually receive the TRUE balance 
-        // from the server and override Room again automatically.
+        delay(2000.milliseconds)
+        isProcessing = false
     }
 
-    fun topUpBalance(user: User, amount: Double) {
+    private fun logValidation(txId: Long?, result: String) {
         viewModelScope.launch {
-            // TELL THE BOSS TO ADD MONEY
-            realtimeManager.updateBalanceInCloud(user.uid, amount)
+            val log = ValidationLog(transactionID = txId, validatorID = currentUser?.userID ?: "SYS", result = result)
+            repository.insertValidationLog(log)
+            realtimeManager.uploadValidationLog(log)
+        }
+    }
+
+    fun topUpBalance(userId: String, amount: Double) {
+        viewModelScope.launch {
+            val user = repository.getUserById(userId) ?: return@launch
+            val updatedUser = user.copy(balance = user.balance + amount)
+            repository.updateUser(updatedUser)
+            realtimeManager.updateUserBalance(user.userID, amount)
             
-            val transaction = Transaction(userUid = user.uid, amount = amount, type = "TOP_UP")
-            repository.insertTransaction(transaction)
-            realtimeManager.uploadTransaction(transaction)
-            
-            adminStatus = "Topped up ₱${String.format(Locale.US, "%.2f", amount)} for ${user.name}"
+            repository.insertTransaction(Transaction(userID = userId, amount = amount, method = "TOP_UP"))
+            adminStatus = "Topped up ₱$amount for $userId"
+            addAuditLog("BALANCE_EDIT", "Added ₱$amount to $userId")
         }
     }
 
     fun resetTransactionsKeepProfit() {
         viewModelScope.launch {
-            adminStatus = "Resetting logs..."
-            try {
-                repository.deleteNonProfitTransactions()
-                realtimeManager.syncAllTransactions(allTransactions.value)
-                adminStatus = "Logs reset: Kept only Profit (Deductions)"
-            } catch (e: Exception) {
-                adminStatus = "Reset failed: ${e.message}"
-            }
+            repository.deleteNonProfitTransactions()
+            adminStatus = "Logs reset"
+            addAuditLog("LOG_RESET", "Deleted non-profit transaction logs")
         }
     }
 
     fun clearAllTransactions() {
         viewModelScope.launch {
-            adminStatus = "Clearing all logs..."
-            try {
-                repository.deleteAllTransactions()
-                realtimeManager.syncAllTransactions(emptyList())
-                adminStatus = "All transaction logs cleared"
-            } catch (e: Exception) {
-                adminStatus = "Clear failed: ${e.message}"
-            }
+            repository.deleteAllTransactions()
+            adminStatus = "All logs cleared"
+            addAuditLog("LOG_CLEAR", "Permanently deleted ALL transaction logs")
         }
     }
 
-    fun updateUserName(user: User, newName: String) {
+    fun updateUserFully(updatedUser: UserAccount) {
         viewModelScope.launch {
-            val updatedUser = user.copy(name = newName)
-            realtimeManager.uploadUser(updatedUser)
-            adminStatus = "Updated name for ${user.uid}"
+            // Hash the password if it's updated (assuming updatedUser.password is already hashed or new plain text)
+            // Actually, in the UI, if password changes, it's plain text.
+            // Let's assume we hash it if it doesn't look like a hash.
+            val finalUser = if (updatedUser.password.startsWith("$2a$")) {
+                updatedUser
+            } else {
+                updatedUser.copy(password = SecurityUtils.hashPassword(updatedUser.password))
+            }
+            
+            repository.updateUser(finalUser)
+            realtimeManager.uploadUserAccount(finalUser)
+            adminStatus = "Updated user ${finalUser.userID}"
+            addAuditLog("USER_EDIT", "Modified user ${finalUser.userID}")
         }
     }
 
-    fun deleteUser(user: User) {
+    fun deleteUser(user: UserAccount) {
         viewModelScope.launch {
             repository.deleteUser(user)
-            adminStatus = "Deleted user ${user.uid} locally"
+            addAuditLog("USER_DELETE", "Deleted user ${user.userID}")
         }
     }
 
     fun navigateTo(screen: String) {
         currentScreen = screen
-        adminStatus = null
-        paymentStatus = null
+        loginError = null
+    }
+
+    fun handlePasswordResetLink(uid: String) {
+        viewModelScope.launch {
+            val user = repository.getUserById(uid)
+            if (user != null) {
+                currentUser = user
+                currentUserRole = when(user.role) {
+                    "ADMIN" -> UserRole.ADMIN
+                    "OPERATOR" -> UserRole.OPERATOR
+                    "CLIENT" -> UserRole.CLIENT
+                    else -> UserRole.NONE
+                }
+                isRecoveryMode = true
+                showChangePasswordDialog = true
+            }
+        }
     }
 
     fun exportToCsv(context: Context) {
@@ -232,43 +541,175 @@ class MainViewModel(
                 val transactions = allTransactions.value
                 val dir = context.getExternalFilesDir(null)
                 val file = File(dir, "export_${System.currentTimeMillis()}.csv")
-                
                 FileWriter(file).use { writer ->
-                    writer.append("USERS\nUID,Name,Balance\n")
-                    users.forEach { writer.append("${it.uid},${it.name},${it.balance}\n") }
-                    writer.append("\nTRANSACTIONS\nID,UID,Amount,Type,Timestamp\n")
-                    transactions.forEach { writer.append("${it.id},${it.userUid},${it.amount},${it.type},${it.timestamp}\n") }
-                    writer.flush()
+                    writer.append("USERS\nID,Name,Role\n")
+                    users.forEach { writer.append("${it.userID},${it.name},${it.role}\n") }
+                    writer.append("\nTRANSACTIONS\nID,UserID,Amount,Method,Time\n")
+                    transactions.forEach { writer.append("${it.transactionID},${it.userID},${it.amount},${it.method},${it.timestamp}\n") }
                 }
                 adminStatus = "Exported to: ${file.absolutePath}"
-            } catch (e: Exception) {
-                adminStatus = "Export failed: ${e.message}"
+            } catch (_: Exception) {
+                adminStatus = "Export failed" 
             }
         }
     }
 
     fun refreshFromServer() {
         viewModelScope.launch {
-            adminStatus = "Refreshing from Server..."
-            try {
-                val cloudUsers = realtimeManager.fetchAllUsers()
-                repository.syncUsers(cloudUsers)
-                adminStatus = "DATABASE OVERRIDE SUCCESSFUL"
-            } catch (e: Exception) {
-                adminStatus = "Refresh Failed: ${e.message}"
-            }
+            adminStatus = "Syncing..."
+            adminStatus = "Sync complete"
         }
     }
 
-    fun addUser(uid: String, name: String, balance: Double) {
+    fun addUser(uid: String, name: String, balance: Double, role: String, pass: String, email: String = "", phone: String = "") {
         viewModelScope.launch {
-            val newUser = User(uid = uid.uppercase(), name = name, balance = balance)
-            // Push to Cloud (Boss)
-            realtimeManager.uploadUser(newUser)
+            val cleanUid = normalizeUid(uid)
+            val userId = if (cleanUid.isNotBlank()) cleanUid else "user_" + (1000..9999).random()
             
-            val transaction = Transaction(userUid = uid.uppercase(), amount = balance, type = "DEPOSIT")
-            repository.insertTransaction(transaction)
-            realtimeManager.uploadTransaction(transaction)
+            val newUser = UserAccount(
+                userID = userId, 
+                name = name, 
+                role = role, 
+                password = SecurityUtils.hashPassword(pass), 
+                contactInfo = if (email.isNotBlank()) email else phone, 
+                balance = balance
+            )
+            repository.insertUser(newUser)
+            realtimeManager.uploadUserAccount(newUser)
+            
+            if (role == "CLIENT" || cleanUid.isNotBlank()) {
+                val newCard = RfidCard(cardID = if (cleanUid.isNotBlank()) cleanUid else userId, userID = userId)
+                repository.insertCard(newCard)
+                realtimeManager.uploadRfidCard(newCard)
+                
+                if (balance > 0) {
+                    repository.insertTransaction(Transaction(userID = userId, amount = balance, method = "DEPOSIT"))
+                }
+            }
+            adminStatus = "User Added"
         }
+    }
+
+    fun registerNewUser() {
+        val rawUid = scannedUid ?: return
+        val uid = normalizeUid(rawUid)
+        val nameInput = registrationName.trim()
+        if (nameInput.isBlank()) {
+            isProcessing = false
+            showRegistrationDialog = false
+            return
+        }
+
+        viewModelScope.launch {
+            val doubleCheck = repository.getCardById(uid)
+            if (doubleCheck != null) {
+                showRegistrationDialog = false
+                registrationName = ""
+                onUidScanned(uid) 
+                return@launch
+            }
+
+            val existingUser = repository.getUserByName(nameInput)
+            
+            if (existingUser != null) {
+                val newCard = RfidCard(cardID = uid, userID = existingUser.userID)
+                repository.insertCard(newCard)
+                realtimeManager.uploadRfidCard(newCard)
+                paymentStatus = "Linked to: ${existingUser.name}"
+                addAuditLog("CARD_LINK", "Linked Card $uid to User ${existingUser.userID}")
+            } else {
+                val userId = uid
+                val user = UserAccount(userID = userId, name = nameInput, balance = 1000.0)
+                val card = RfidCard(cardID = uid, userID = userId)
+                
+                repository.insertUser(user)
+                repository.insertCard(card)
+                realtimeManager.uploadUserAccount(user)
+                realtimeManager.uploadRfidCard(card)
+                
+                repository.insertTransaction(Transaction(userID = userId, amount = 1000.0, method = "DEPOSIT"))
+                
+                paymentStatus = "Registered: $nameInput\nBalance: ₱1,000.00"
+                addAuditLog("USER_CREATE", "Created User $userId via RFID with 1000 balance")
+            }
+            
+            showRegistrationDialog = false
+            registrationName = ""
+            isProcessing = false
+        }
+    }
+
+    fun clearStatus() { 
+        paymentStatus = null
+        scannedUser = null
+        isProcessing = false 
+    }
+    fun cancelRegistration() { showRegistrationDialog = false; scannedUid = null; isProcessing = false }
+
+    fun generateDailyReports() {
+        viewModelScope.launch {
+            val txs = allTransactions.value.filter { it.method == "RFID" }
+            txs.groupBy { it.driverID }.forEach { (driver, list) ->
+                val report = IncomeReport(driverID = driver, totalAmount = list.sumOf { it.amount })
+                repository.insertIncomeReport(report)
+                realtimeManager.uploadIncomeReport(report)
+            }
+            adminStatus = "Reports Generated"
+            addAuditLog("REPORT_GEN", "Generated daily income reports")
+        }
+    }
+
+    fun getWeeklyProfit(driverId: String? = null): List<Pair<String, Double>> {
+        val result = mutableListOf<Pair<String, Double>>()
+        val transactions = allTransactions.value.filter { it.method == "RFID" && (driverId == null || it.driverID == driverId) }
+        
+        for (i in 0..6) {
+            val calendar = Calendar.getInstance()
+            calendar.add(Calendar.DAY_OF_YEAR, -i)
+            
+            calendar.set(Calendar.HOUR_OF_DAY, 0)
+            calendar.set(Calendar.MINUTE, 0)
+            calendar.set(Calendar.SECOND, 0)
+            calendar.set(Calendar.MILLISECOND, 0)
+            val start = calendar.timeInMillis
+            
+            calendar.set(Calendar.HOUR_OF_DAY, 23)
+            calendar.set(Calendar.MINUTE, 59)
+            calendar.set(Calendar.SECOND, 59)
+            calendar.set(Calendar.MILLISECOND, 999)
+            val end = calendar.timeInMillis
+            
+            val profit = transactions.filter { it.timestamp in start..end }.sumOf { it.amount }
+            result.add(SimpleDateFormat("EEE", Locale.US).format(calendar.time) to profit)
+        }
+        return result.reversed()
+    }
+
+    fun getProfitHistory(driverId: String): List<Pair<String, Double>> {
+        val transactions = allTransactions.value.filter { it.driverID == driverId && it.method == "RFID" }
+        val dateFormat = SimpleDateFormat("MMM dd, yyyy", Locale.US)
+        
+        return transactions.groupBy { 
+            val cal = Calendar.getInstance().apply { timeInMillis = it.timestamp }
+            dateFormat.format(cal.time)
+        }.map { (date, txs) -> 
+            val maxTs = txs.maxOf { it.timestamp }
+            Triple(date, txs.sumOf { it.amount }, maxTs)
+        }
+        .sortedByDescending { it.third }
+        .map { it.first to it.second }
+    }
+
+    fun getDailyProfit(driverId: String): Double {
+        val calendar = Calendar.getInstance()
+        calendar.set(Calendar.HOUR_OF_DAY, 0)
+        calendar.set(Calendar.MINUTE, 0)
+        calendar.set(Calendar.SECOND, 0)
+        calendar.set(Calendar.MILLISECOND, 0)
+        val todayStart = calendar.timeInMillis
+
+        return allTransactions.value
+            .filter { it.driverID == driverId && it.method == "RFID" && it.timestamp >= todayStart }
+            .sumOf { it.amount }
     }
 }

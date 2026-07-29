@@ -8,12 +8,12 @@ plugins {
 
 android {
     namespace = "com.example.rfidpaymentsys"
-    compileSdk = libs.versions.compileSdk.get().toInt()
+    compileSdk = libs.versions.compileSdk.get().toString().toInt()
 
     defaultConfig {
         applicationId = "com.example.rfidpaymentsys"
-        minSdk = libs.versions.minSdk.get().toInt()
-        targetSdk = libs.versions.targetSdk.get().toInt()
+        minSdk = libs.versions.minSdk.get().toString().toInt()
+        targetSdk = libs.versions.targetSdk.get().toString().toInt()
         versionCode = 1
         versionName = "1.0"
 
@@ -36,8 +36,12 @@ android {
     buildFeatures {
         compose = true
     }
-    kotlinOptions {
-        jvmTarget = "17"
+    // Deprecated kotlinOptions migrated to compilerOptions
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
     }
 }
 
@@ -65,6 +69,8 @@ dependencies {
     ksp(libs.androidx.room.compiler)
 
     implementation(libs.usb.serial)
+    implementation(libs.lottie.compose)
+    implementation(libs.jbcrypt)
 
     implementation(libs.kotlinx.coroutines.android)
 
