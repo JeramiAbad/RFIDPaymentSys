@@ -36,11 +36,12 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.ImeAction
 import com.example.rfidpaymentsys.data.entity.UserAccount
+import java.util.Locale
 
 
 @Composable
 fun HomeScreen(viewModel: MainViewModel) {
-    val users by viewModel.allUsers.collectAsState()
+    val users by viewModel.recentUsers.collectAsState()
     val operator = viewModel.currentUser // Logged in operator
     var tempGcashNumber by remember { mutableStateOf(operator?.gcashNumber ?: "") }
 
@@ -305,6 +306,12 @@ fun UserListItem(user: UserAccount) {
                 Text(text = user.name, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Text(text = "ID: ${user.userID}", fontSize = 12.sp, color = Color.Gray)
             }
+            Text(
+                text = "₱${String.format(Locale.US, "%.2f", user.balance)}",
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
+                color = MaterialTheme.colorScheme.primary
+            )
         }
     }
 }

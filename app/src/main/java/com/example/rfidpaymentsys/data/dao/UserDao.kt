@@ -14,7 +14,7 @@ interface UserDao {
     @Query("SELECT * FROM user_accounts WHERE name = :name COLLATE NOCASE")
     suspend fun getUserByName(name: String): UserAccount?
 
-    @Query("SELECT * FROM user_accounts")
+    @Query("SELECT * FROM user_accounts ORDER BY registrationDate DESC")
     fun getAllUsers(): Flow<List<UserAccount>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)

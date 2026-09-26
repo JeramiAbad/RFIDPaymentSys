@@ -4,11 +4,7 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
-import com.example.rfidpaymentsys.data.dao.AuditLogDao
-import com.example.rfidpaymentsys.data.dao.IncomeReportDao
-import com.example.rfidpaymentsys.data.dao.TransactionDao
-import com.example.rfidpaymentsys.data.dao.UserDao
-import com.example.rfidpaymentsys.data.dao.ValidationLogDao
+import com.example.rfidpaymentsys.data.dao.*
 import com.example.rfidpaymentsys.data.entity.*
 
 @Database(

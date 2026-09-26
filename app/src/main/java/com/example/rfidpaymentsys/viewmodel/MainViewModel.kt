@@ -7,6 +7,7 @@ import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -44,7 +45,39 @@ class MainViewModel(
     var gcashNumber by mutableStateOf("") 
     var showGcashLinkDialog by mutableStateOf(false)
 
-    init {
+    // Guards against attaching the Firebase listeners more than once. The
+    // anonymous sign-in in RFIDPaymentApp is asynchronous, so we cannot
+    // assume auth is ready the instant this ViewModel is constructed —
+    // attaching a listener before auth completes gets it permanently
+    // rejected with "permission denied" by our auth-required database
+    // rules, and Firebase does NOT automatically retry it once auth
+    // finishes. We wait for a confirmed signed-in user before attaching.
+    private var firebaseListenersStarted = false
+
+    private fun startFirebaseListenersWhenReady() {
+        val auth = com.google.firebase.auth.FirebaseAuth.getInstance()
+
+        fun attachListeners() {
+            if (firebaseListenersStarted) return
+            firebaseListenersStarted = true
+            attachFirebaseListeners()
+        }
+
+        if (auth.currentUser != null) {
+            // Already signed in (common case: app was already open once).
+            attachListeners()
+        } else {
+            // Not signed in yet — wait for RFIDPaymentApp's anonymous
+            // sign-in to complete, then attach.
+            auth.addAuthStateListener { firebaseAuth ->
+                if (firebaseAuth.currentUser != null) {
+                    attachListeners()
+                }
+            }
+        }
+    }
+
+    private fun attachFirebaseListeners() {
         realtimeManager.listenToUsers { cloudUsers ->
             viewModelScope.launch {
                 repository.syncUsers(cloudUsers)
@@ -83,6 +116,10 @@ class MainViewModel(
         realtimeManager.listenToGcashNumber { number -> gcashNumber = number }
     }
 
+    init {
+        startFirebaseListenersWhenReady()
+    }
+
     var isConnected by mutableStateOf(false)
     var scannedUid by mutableStateOf<String?>(null)
     var currentUser by mutableStateOf<UserAccount?>(null)
@@ -113,6 +150,25 @@ class MainViewModel(
 
     val allTransactions: StateFlow<List<Transaction>> = repository.allTransactions
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val recentUsers: StateFlow<List<UserAccount>> = combine(
+        repository.allUsers,
+        repository.allTransactions,
+        snapshotFlow { scannedUser }
+    ) { users, transactions, currentScannedUser ->
+        val lastTxMap = transactions
+            .groupBy { it.userID }
+            .mapValues { (_, txList) -> txList.maxOfOrNull { it.timestamp } ?: 0L }
+
+        users.filter { it.userID.isNotBlank() }
+            .sortedByDescending { user ->
+                val isScanned = currentScannedUser?.userID == user.userID
+                val scanBonus = if (isScanned) 1_000_000_000_000_000L else 0L
+                val txTime = lastTxMap[user.userID] ?: 0L
+                val regTime = user.registrationDate
+                maxOf(txTime, regTime) + scanBonus
+            }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val allAuditLogs: StateFlow<List<AuditLog>> = repository.allAuditLogs
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
